@@ -74,6 +74,29 @@
       ]
     },
     {
+      "name": "Ragnar OS for CardputerZero",
+      "description": "Raspberry Pi OS Lite (Trixie) with the Ragnar network security toolkit. Boots into Ragnar instead of the stock launcher.",
+      "icon": "https://cardputer-zero-repo.oss-cn-shenzhen.aliyuncs.com/icons/ragnar-os.png",
+      "url": "https://ragnar.life/images/RagnarOS-CardputerZero-arm64.img.xz",
+      "extract_size": 0,
+      "extract_sha256": "",
+      "image_download_size": 1648245572,
+      "image_download_sha256": "",
+      "release_date": "2026-11-15",
+      "init_format": "cloudinit-rpi",
+      "website": "https://ragnar.life/",
+      "devices": [
+        "m5-cardputerzero"
+      ],
+      "architecture": "armv8",
+      "capabilities": [
+        "i2c",
+        "spi",
+        "serial",
+        "usb_otg"
+      ]
+    },
+    {
       "name": "CM4StackOS Canary (32-bit)",
       "description": "M5Stack CM4Stack OS based on Raspberry Pi OS Bullseye armhf.",
       "icon": "https://cardputer-zero-repo.oss-cn-shenzhen.aliyuncs.com/icons/cm4stack.png",
