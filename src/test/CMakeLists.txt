@@ -585,6 +585,8 @@ add_custom_target(test_device_io_limits
 # ============================================================================
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    find_package(Threads REQUIRED)
+
     add_executable(file_operations_async_test
         ${CMAKE_CURRENT_SOURCE_DIR}/../file_operations.h
         ${CMAKE_CURRENT_SOURCE_DIR}/../file_operations.cpp
@@ -599,6 +601,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 
     target_link_libraries(file_operations_async_test PRIVATE
         Catch2::Catch2WithMain
+        Threads::Threads
     )
 
     if(LIBURING_FOUND)
@@ -621,7 +624,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         $<$<CONFIG:Debug>:-g -O0>
     )
 
-    catch_discover_tests(file_operations_async_test PROPERTIES SKIP_RETURN_CODE 4)
+    catch_discover_tests(file_operations_async_test PROPERTIES
+        SKIP_REGULAR_EXPRESSION "SKIPPED:"
+        TIMEOUT 30
+    )
 
     add_custom_target(test_file_operations_async
         COMMAND file_operations_async_test

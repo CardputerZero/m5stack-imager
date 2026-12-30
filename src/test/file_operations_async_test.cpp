@@ -42,6 +42,8 @@ std::vector<std::uint8_t> makePattern(std::size_t size, std::uint8_t seed) {
 }
 
 bool createZeroFile(const std::string &path, std::size_t size) {
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     if (!out) {
         return false;
@@ -346,16 +348,104 @@ TEST_CASE("DrainAndSwitchToSync completes while submitting thread polls", "[file
     REQUIRE(ops->Close() == FileError::kSuccess);
 }
 
+TEST_CASE("Concurrent poll with wait or close keeps completion queue intact", "[file_ops][async]") {
+    constexpr int kDepth = 4;
+    constexpr std::size_t kChunk = 64 * 1024;
+    constexpr int kRounds = 5;
+
+    std::vector<std::vector<std::uint8_t>> buffers;
+    for (int i = 0; i < kDepth; ++i) {
+        buffers.push_back(makePattern(kChunk, static_cast<std::uint8_t>(0xE0 + i)));
+    }
+    std::atomic<int> returned{0};
+    ScratchFile file(kDepth * kChunk);
+    REQUIRE(file.ok());
+
+    auto ops = FileOperations::Create();
+    if (!ops->IsAsyncIOSupported()) {
+        SKIP("async I/O is not available in this build");
+    }
+
+    auto runRound = [&](int variant) {
+        REQUIRE(ops->OpenDevice(file.path) == FileError::kSuccess);
+        REQUIRE(ops->SetAsyncQueueDepth(kDepth));
+        returned.store(0);
+        for (int i = 0; i < kDepth; ++i) {
+            REQUIRE(ops->AsyncWriteSequential(
+                        buffers[i].data(), kChunk,
+                        [&returned](FileError, std::size_t) {
+                            std::this_thread::sleep_for(std::chrono::microseconds(200));
+                            returned.fetch_add(1);
+                        }) == FileError::kSuccess);
+        }
+
+        FileError otherResult = FileError::kSuccess;
+        std::thread other([&]() {
+            if (variant == 2) {
+                ops->CancelAsyncIO();
+            }
+            if (variant == 0) {
+                otherResult = ops->WaitForPendingWrites();
+            } else {
+                otherResult = ops->Close();
+            }
+        });
+
+        const bool drained = waitUntil(
+            [&ops]() {
+                ops->PollAsyncCompletions();
+                return ops->GetPendingWriteCount() == 0;
+            },
+            std::chrono::seconds(5));
+        other.join();
+
+        CHECK(drained);
+        CHECK(otherResult == FileError::kSuccess);
+        CHECK(ops->GetPendingWriteCount() == 0);
+        CHECK(returned.load() == kDepth);
+        REQUIRE(ops->Close() == FileError::kSuccess);
+        CHECK(matchesBytes(file.path, 0, buffers[0]));
+    };
+
+    SECTION("non-owner wait") {
+        for (int round = 0; round < kRounds; ++round) {
+            runRound(0);
+        }
+    }
+    SECTION("non-owner close") {
+        for (int round = 0; round < kRounds; ++round) {
+            runRound(1);
+        }
+    }
+    SECTION("cancel then close") {
+        for (int round = 0; round < kRounds; ++round) {
+            runRound(2);
+        }
+    }
+}
+
 TEST_CASE("Synchronous writes still work with queue depth one", "[file_ops]") {
     constexpr std::size_t kChunk = 64 * 1024;
     std::vector<std::uint8_t> buffer = makePattern(kChunk, 0xC0);
     ScratchFile file(kChunk);
     REQUIRE(file.ok());
+    std::atomic<int> calls{0};
+    std::atomic<int> errorCode{-1};
+    std::atomic<std::size_t> callbackBytes{0};
 
     auto ops = FileOperations::Create();
     REQUIRE(ops->OpenDevice(file.path) == FileError::kSuccess);
     ops->SetAsyncQueueDepth(1);
-    REQUIRE(ops->WriteSequential(buffer.data(), buffer.size()) == FileError::kSuccess);
+    REQUIRE(ops->AsyncWriteSequential(
+                buffer.data(), buffer.size(),
+                [&calls, &errorCode, &callbackBytes](FileError error, std::size_t bytes) {
+                    errorCode.store(static_cast<int>(error));
+                    callbackBytes.store(bytes);
+                    calls.fetch_add(1);
+                }) == FileError::kSuccess);
+    CHECK(calls.load() == 1);
+    CHECK(errorCode.load() == static_cast<int>(FileError::kSuccess));
+    CHECK(callbackBytes.load() == buffer.size());
     REQUIRE(ops->WaitForPendingWrites() == FileError::kSuccess);
     REQUIRE(ops->Close() == FileError::kSuccess);
     CHECK(matchesBytes(file.path, 0, buffer));
