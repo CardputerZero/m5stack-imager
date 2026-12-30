@@ -361,7 +361,8 @@ FileError LinuxFileOperations::GetSize(std::uint64_t& size) {
 FileError LinuxFileOperations::Close() {
   // Wait for any pending async writes
   WaitForPendingWrites();
-  
+  cq_owner_thread_.store(std::thread::id{}, std::memory_order_relaxed);
+
   if (fd_ >= 0) {
     if (close(fd_) != 0) {
       fd_ = -1;
@@ -615,7 +616,9 @@ FileError LinuxFileOperations::AsyncWriteSequential(const std::uint8_t* data, st
     if (callback) callback(first_async_error_, 0);
     return first_async_error_;
   }
-  
+
+  cq_owner_thread_.store(std::this_thread::get_id(), std::memory_order_relaxed);
+
   // Process any completed writes first (non-blocking)
   ProcessCompletions(false);
   
@@ -693,19 +696,13 @@ FileError LinuxFileOperations::AsyncWriteSequential(const std::uint8_t* data, st
 }
 
 void LinuxFileOperations::PollAsyncCompletions() {
-  // Intentionally a no-op on Linux.
-  //
-  // Unlike Windows IOCP, io_uring's CQ is not thread-safe for multiple
-  // consumers. The extract thread is the sole CQ consumer — it polls via
-  // ProcessCompletions() inside AsyncWriteSequential() and
-  // WaitForPendingWrites(). External callers (watchdog timer, download
-  // thread's _updateBottleneckState) must not touch the CQ directly, as
-  // concurrent peek/cqe_seen calls cause double-processing or skipped
-  // completions.
-  //
-  // This is safe because the extract thread's blocking wait uses 100ms
-  // timeouts with cancellation checks, so completions are always drained
-  // promptly without external prodding.
+#ifdef HAVE_LIBURING
+  // io_uring has a single completion consumer. Only the thread that submits
+  // writes may reap here; calls from other threads stay no-ops.
+  if (cq_owner_thread_.load(std::memory_order_relaxed) == std::this_thread::get_id()) {
+    ProcessCompletions(false);
+  }
+#endif
 }
 
 void LinuxFileOperations::CancelAsyncIO() {

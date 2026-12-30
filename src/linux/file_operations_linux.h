@@ -12,6 +12,7 @@
 #include <condition_variable>
 #include <vector>
 #include <unordered_map>
+#include <thread>
 
 // Forward declare io_uring struct to avoid header dependency in .h
 // When HAVE_LIBURING is not defined, this is just used as an opaque pointer (always nullptr)
@@ -119,7 +120,10 @@ class LinuxFileOperations : public FileOperations {
   std::unordered_map<std::uint64_t, PendingWrite> pending_callbacks_;
   std::uint64_t next_write_id_;
   mutable std::mutex pending_mutex_;
-  
+
+  // Thread that submits io_uring writes; the completion queue has a single consumer.
+  std::atomic<std::thread::id> cq_owner_thread_{};
+
   // Note: write_latency_stats_ is inherited from FileOperations base class
 
   FileError OpenInternal(const char* path, int flags, mode_t mode = 0);
