@@ -123,6 +123,7 @@ class LinuxFileOperations : public FileOperations {
 
   // Thread that submits io_uring writes; the completion queue has a single consumer.
   std::atomic<std::thread::id> cq_owner_thread_{};
+  std::mutex cq_mutex_;
 
   // Note: write_latency_stats_ is inherited from FileOperations base class
 

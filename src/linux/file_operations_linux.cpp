@@ -115,6 +115,7 @@ void LinuxFileOperations::CleanupIOUring() {
 }
 
 void LinuxFileOperations::ProcessCompletions(bool wait) {
+    std::lock_guard<std::mutex> cqLock(cq_mutex_);
     if (ring_ == nullptr || pending_writes_.load() == 0) {
         return;
     }
@@ -730,8 +731,8 @@ void LinuxFileOperations::CancelAsyncIO() {
 
   // Note: we do NOT call ProcessCompletions here. CancelAsyncIO may be
   // called from any thread (e.g. main thread via cancelDownload), but the
-  // extract thread is the sole CQ consumer. The cancelled_ flag will cause
-  // the extract thread to exit its write loop, and WaitForPendingWrites
+  // submitting thread is the sole CQ consumer. The cancelled_ flag will cause
+  // the writing thread to exit its write loop, and WaitForPendingWrites
   // will drain the -ECANCELED completions.
 #endif
 }
@@ -930,12 +931,12 @@ bool LinuxFileOperations::DrainAndSwitchToSync(int stallTimeoutSeconds) {
   auto lastProgressTime = startTime;
   int lastPending = pending;
   
-  // Wait for the extract thread to drain pending writes.
-  // We do NOT call ProcessCompletions here — the extract thread is the sole
+  // Wait for the submitting thread to drain pending writes.
+  // We do NOT call ProcessCompletions here — the submitting thread is the sole
   // CQ consumer (io_uring is not thread-safe for multiple consumers).
-  // Once sync_fallback_mode_ is set above, the extract thread will stop
+  // Once sync_fallback_mode_ is set above, the submitting thread will stop
   // submitting new writes and drain the remaining ones via its own
-  // ProcessCompletions calls in AsyncWriteSequential/WaitForPendingWrites.
+  // ProcessCompletions calls in AsyncWriteSequential/WaitForPendingWrites/PollAsyncCompletions.
   while (pending_writes_.load() > 0) {
     int currentPending = pending_writes_.load();
     auto now = std::chrono::steady_clock::now();
@@ -958,7 +959,7 @@ bool LinuxFileOperations::DrainAndSwitchToSync(int stallTimeoutSeconds) {
       }
     }
 
-    // Brief sleep to avoid spinning — the extract thread is doing the actual draining
+    // Brief sleep to avoid spinning — the submitting thread is doing the actual draining
     usleep(100000);  // 100ms
   }
   
