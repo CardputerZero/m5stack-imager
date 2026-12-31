@@ -62,7 +62,7 @@ jobs:
             ALL_DONE=true
             ALL_SUCCESS=true
 
-            for workflow in "Linux Build and Release" "macOS Build and Release" "Windows Build and Release"; do
+            for workflow in "Linux Build and Release" "Linux Debian 12 Build and Release" "macOS Build and Release" "Windows Build and Release"; do
               RESULT=$(gh run list --repo "$GITHUB_REPOSITORY" \
                 --workflow="$workflow" --commit="$COMMIT" --limit 1 \
                 --json status,conclusion --jq '.[0] // empty')
@@ -108,18 +108,36 @@ jobs:
           COMMIT="${{ steps.info.outputs.commit }}"
           mkdir -p release-assets
 
-          for workflow in "Linux Build and Release" "macOS Build and Release" "Windows Build and Release"; do
-            RUN_ID=$(gh run list --repo "$GITHUB_REPOSITORY" \
+          for workflow in "Linux Build and Release" "Linux Debian 12 Build and Release" "macOS Build and Release" "Windows Build and Release"; do
+            RUN_JSON=$(gh run list --repo "$GITHUB_REPOSITORY" \
               --workflow="$workflow" --commit="$COMMIT" --limit 1 \
-              --json databaseId,conclusion --jq '.[0] | select(.conclusion=="success") | .databaseId')
+              --json databaseId,conclusion --jq '.[0] // empty')
 
-            if [[ -z "$RUN_ID" ]]; then
-              echo "⚠️  No successful run for: $workflow"
+            if [[ -z "$RUN_JSON" ]]; then
+              echo "⚠️  No run found for: $workflow"
               continue
             fi
 
+            RUN_ID=$(echo "$RUN_JSON" | jq -r '.databaseId // empty')
+            CONCLUSION=$(echo "$RUN_JSON" | jq -r '.conclusion // ""')
+
+            if [[ -z "$RUN_ID" ]]; then
+              echo "⚠️  No run id for: $workflow"
+              continue
+            fi
+
+            # A failed workflow run can still contain artifacts from its
+            # successful jobs. For example, an arm64 failure must not prevent
+            # the x64 Linux AppImage from being released. Download whatever the
+            # run produced instead of dropping the whole platform.
+            if [[ "$CONCLUSION" != "success" ]]; then
+              echo "⚠️  $workflow run $RUN_ID finished as '$CONCLUSION'; collecting artifacts from its successful jobs"
+            fi
+
             echo "Downloading from $workflow (run $RUN_ID)..."
-            gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --dir release-assets/
+            if ! gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --dir release-assets/; then
+              echo "⚠️  No downloadable artifacts from $workflow (run $RUN_ID)"
+            fi
           done
 
           echo ""

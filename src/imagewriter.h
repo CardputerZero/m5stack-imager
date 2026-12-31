@@ -539,6 +539,20 @@ protected:
     // Progress watchdog - separate component that monitors for stalls
     WriteProgressWatchdog* _progressWatchdog = nullptr;
     bool _forceSyncMode = false;  // Force sync I/O on next write (after recovery restart)
+
+    // Recovery-restart bookkeeping.  The write watchdog can ask for a retry of a
+    // stalled write in compatibility (sync) mode.  That retry is driven by the
+    // single QThread::finished handler installed by startWrite(), never by an
+    // additional handler: a second handler used to dereference _thread after the
+    // first one had already cleared it, crashing the application.
+    // _restartAfterThreadStops defers the retry until the stalled thread has
+    // finished; _restartAttempts caps automatic retries so an unresponsive
+    // device cannot cause an endless restart loop.
+    bool _restartAfterThreadStops = false;
+    int _restartAttempts = 0;
+
+    // Maximum number of automatic sync-mode retries per write attempt.
+    static constexpr int kMaxAutomaticWriteRestarts = 1;
     
     // Debug options (secret menu)
     bool _debugDirectIO;
@@ -580,6 +594,7 @@ protected:
     void _applySystemdCustomisationFromSettings(const QVariantMap &s);
     void _applyCloudInitCustomisationFromSettings(const QVariantMap &s);
     void _continueStartWriteAfterCacheVerification(bool cacheIsValid);
+    void _resetWriteRecoveryState();
     void scheduleOsListRefresh();
     void _handleMemoryAllocationFailure(const char* what);
     void _handleSetupException(const char* what);

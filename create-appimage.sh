@@ -333,7 +333,25 @@ export LD_LIBRARY_PATH="$QT_DIR/lib:$LD_LIBRARY_PATH"
 export LINUXDEPLOY_PLUGIN_QT_IGNORE_GLOB="*/translations/*"
 # Exclude libsystemd - it must come from the host system to work correctly with DBus
 # Including it causes compatibility issues (see https://github.com/raspberrypi/rpi-imager/issues/1304)
-"$LINUXDEPLOY" --appdir="$APPDIR" --plugin=qt --exclude-library="libwayland-*" --exclude-library="libsystemd*" --exclude-library="libdbus-*" --exclude-library="libcap*" --verbosity=0
+# Exclude GLib/GIO/PCRE2 - they must come from the host system. The app spawns
+# /usr/bin/gsettings and nmcli, and those host tools inherit LD_LIBRARY_PATH:
+# a bundled GLib (older on Ubuntu 22.04, newer on Ubuntu 24.04) makes them fail
+# with missing symbol versions on modern distributions. An older bundled GLib
+# also breaks GNOME text scaling on Ubuntu 24.04+ because gsettings fails.
+# Qt6 links GLib at runtime and every supported desktop provides it.
+# Note: the same exclusions must be repeated for the final --output=appimage call.
+"$LINUXDEPLOY" --appdir="$APPDIR" --plugin=qt \
+    --exclude-library="libwayland-*" \
+    --exclude-library="libsystemd*" \
+    --exclude-library="libdbus-*" \
+    --exclude-library="libcap*" \
+    --exclude-library="libglib-2.0*" \
+    --exclude-library="libgobject-2.0*" \
+    --exclude-library="libgio-2.0*" \
+    --exclude-library="libgmodule-2.0*" \
+    --exclude-library="libgthread-2.0*" \
+    --exclude-library="libpcre2-8*" \
+    --verbosity=0
 
 # Hook for removing files before AppImage creation
 echo "Pre-packaging hook - opportunity to remove unwanted files"
@@ -343,9 +361,19 @@ echo "Pre-packaging hook - opportunity to remove unwanted files"
 #   libsystemd: works with lsblk/libmount/DBus (see #1304, #1577)
 #   libdbus-1:  communicates with host session bus, NEEDED libsystemd which we exclude
 #   libcap:     kernel capabilities interface, orphaned transitive dep of libsystemd
+#   libglib-2.0/libgobject-2.0/libgio-2.0/libgmodule-2.0/libgthread-2.0:
+#               host GLib for desktop integration and the system gsettings/nmcli
+#               tools spawned by the app (a bundled GLib breaks those tools)
+#   libpcre2-8: private dependency of GLib
 rm -f "$APPDIR/usr/lib/libsystemd"*
 rm -f "$APPDIR/usr/lib/libdbus-1"*
 rm -f "$APPDIR/usr/lib/libcap"*
+rm -f "$APPDIR/usr/lib/libglib-2.0"*
+rm -f "$APPDIR/usr/lib/libgobject-2.0"*
+rm -f "$APPDIR/usr/lib/libgio-2.0"*
+rm -f "$APPDIR/usr/lib/libgmodule-2.0"*
+rm -f "$APPDIR/usr/lib/libgthread-2.0"*
+rm -f "$APPDIR/usr/lib/libpcre2-8"*
 rm -rf "$APPDIR/usr/share/doc/libsystemd"*
 rm -rf "$APPDIR/usr/share/doc/libdbus"*
 rm -rf "$APPDIR/usr/share/doc/libcap"*
@@ -403,6 +431,12 @@ export LD_LIBRARY_PATH="$QT_DIR/lib:$LD_LIBRARY_PATH"
     --exclude-library="libdbus-*" \
     --exclude-library="libcap*" \
     --exclude-library="libwayland-*" \
+    --exclude-library="libglib-2.0*" \
+    --exclude-library="libgobject-2.0*" \
+    --exclude-library="libgio-2.0*" \
+    --exclude-library="libgmodule-2.0*" \
+    --exclude-library="libgthread-2.0*" \
+    --exclude-library="libpcre2-8*" \
     --output=appimage \
     --verbosity=0
 
