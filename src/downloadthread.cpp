@@ -1370,7 +1370,7 @@ void DownloadThread::forcePollAsyncCompletions()
 {
     // Called from progress watchdog when stall detected
     // This can unstick deadlocks where the download thread is blocked
-    // in the ring buffer and not polling for IOCP completions
+    // in the ring buffer and not polling for completion events
     if (_file && _file->IsAsyncIOSupported()) {
         int beforeCount = _file->GetPendingWriteCount();
         _file->PollAsyncCompletions();
