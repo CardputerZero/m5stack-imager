@@ -32,6 +32,17 @@ public:
     virtual bool isImage() override;
     virtual void enableMultipleFileExtraction();
 
+    /*
+     * Cancel extraction and wait (up to timeoutMs) for the internal extraction
+     * thread to stop.  Returns true when the thread is no longer running.
+     *
+     * Used by the stalled-write recovery path: the imager must not destroy the
+     * thread object (Qt aborts when a running QThread is destroyed) nor start
+     * writing to the storage device again while the old extraction thread may
+     * still be using it.
+     */
+    bool cancelAndWaitForExtraction(int timeoutMs);
+
 signals:
     void downloadProgressChanged(quint64 now, quint64 total);
     void decompressProgressChanged(quint64 now, quint64 total);
@@ -77,6 +88,13 @@ protected:
     
     // Stall error message (set from libarchive callback, used in error handler)
     QString _stallErrorMessage;
+
+    // When true, extractImageRun() enables only libarchive's "raw" format instead
+    // of all archive formats.  Set for single-stream compressed images
+    // (.gz/.xz/.zst/...), where enabling the real archive formats lets
+    // libarchive's tar bidder claim the decompressed payload (e.g. one that
+    // starts with zero blocks) and then fail to read any data.
+    bool _rawStreamOnly = false;
 
     void _pushQueue(const char *data, size_t len);
     void _cancelExtract();

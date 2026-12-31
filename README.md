@@ -81,6 +81,19 @@ cmake -S . -B ../build -DCMAKE_BUILD_TYPE=RelWithDebInfo
 cmake --build ../build
 ```
 
+### Linux AppImage build
+
+`create-appimage.sh` expects Qt 6.9 and liburing >= 2.2 headers: the Linux async
+I/O code uses `io_uring_sqe_set_data64` and `io_uring_prep_cancel64`. Ubuntu
+22.04 only ships liburing 2.1, so the x64 CI job builds liburing 2.5 from
+source and installs it to `/usr/local` before running the script. Build the
+same version locally when building on Ubuntu 22.04. The Debian 12 workflow
+builds natively in a `debian:12` container and uses Debian 12's liburing 2.3.
+
+The script intentionally does not bundle GLib/GIO/PCRE2. They must come from
+the host because the app invokes `/usr/bin/gsettings` and `nmcli`; a bundled
+GLib would be loaded by those host tools through `LD_LIBRARY_PATH`.
+
 ## GitHub Actions and Releases
 
 The repository includes release workflows for all supported desktop platforms:
@@ -88,12 +101,39 @@ The repository includes release workflows for all supported desktop platforms:
 - `.github/workflows/windows-release.yml` builds an unsigned Windows x64
   installer and portable zip.
 - `.github/workflows/macos-release.yml` builds a macOS arm64 DMG.
-- `.github/workflows/linux-release.yml` builds a Linux x64 tarball.
+- `.github/workflows/linux-release.yml` builds Linux x64 and arm64 AppImages.
+  The x64 build runs on Ubuntu 22.04 and is checked for the glibc/GLIBCXX
+  limits below; arm64 is built on Ubuntu 24.04.
+- `.github/workflows/linux-debian12-release.yml` builds an additional Linux x64
+  AppImage natively inside a Debian 12 container.
+
+### Linux runtime requirements
+
+AppImages do not bundle glibc or libstdc++, so the build base sets the minimum
+glibc/GLIBCXX versions:
+
+- `linux-x64`: built on Ubuntu 22.04; requires glibc >= 2.35 and
+  libstdc++ >= `GLIBCXX_3.4.29`. Supports Debian 12, Ubuntu 22.04 and newer.
+  It also needs the host GLib (`libglib2.0-0`), X11/xcb and OpenGL libraries.
+  x64 AppImage releases up to and including 3.0.0 were built on Ubuntu 24.04
+  and require glibc 2.38/`GLIBCXX_3.4.31`; they cannot be repaired in place on
+  Debian 12 or Ubuntu 22.04 and must be replaced by downloading a newer build.
+- `linux-x64-debian12`: built natively on Debian 12; requires glibc >= 2.36 and
+  libstdc++ >= `GLIBCXX_3.4.30`. Supports Debian 12 and newer. It will not
+  start on Ubuntu 22.04 (glibc 2.35); use the regular `linux-x64` build there.
+- `linux-arm64`: currently uses the official Qt 6.9.0 arm64 package, which is
+  built on Ubuntu 24.04 and requires glibc >= 2.38 and `GLIBCXX_3.4.32`. It
+  runs on Ubuntu 24.04+ / Debian 13+, but not on Debian 12 (glibc 2.36) or
+  Ubuntu 22.04 (glibc 2.35). Supporting those older arm64 systems requires
+  building Qt 6.9 from source on an older base.
 
 The workflows run on `push`, `pull_request`, and manual `workflow_dispatch`.
-Tagged builds also upload artifacts to the matching GitHub Release. The Windows
-workflow produces:
+Tagged builds also upload artifacts to the matching GitHub Release. The Linux
+and Windows workflows produce:
 
+- `M5-Imager-<version>-linux-x64.AppImage`
+- `M5-Imager-<version>-linux-x64-debian12.AppImage`
+- `M5-Imager-<version>-linux-arm64.AppImage`
 - `M5-Imager-<version>-windows-x64-installer.exe`
 - `M5-Imager-<version>-windows-x64-portable.zip`
 
@@ -121,5 +161,7 @@ release.
   `image_download_sha256` once the final image artifact is available.
 - Decide whether M5Stack wants its own anonymous metrics endpoint; telemetry is
   disabled by default in this fork.
+- Add Debian 12 / Ubuntu 22.04 arm64 support by building Qt 6.9 from source on
+  an older base; the official Qt arm64 package requires glibc 2.38.
 - Add M5Stack-specific first boot customisation only after the target image
   layout is fixed.

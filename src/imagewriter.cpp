@@ -1343,13 +1343,62 @@ void ImageWriter::startWrite()
     connect(_thread, SIGNAL(error(QString)), SLOT(onError(QString)));
     connect(_thread, SIGNAL(finalizing()), SLOT(onFinalizing()));
     connect(_thread, SIGNAL(preparationStatusUpdate(QString)), SLOT(onPreparationStatusUpdate(QString)));
-    // Ensure cleanup of thread pointer on finish in all paths
+    // Ensure cleanup of thread pointer on finish in all paths.
+    //
+    // This handler is the single owner of _thread's lifetime and of the deferred
+    // recovery restart: restartWrite() only sets _restartAfterThreadStops and
+    // cancels the thread.  Do NOT add another QThread::finished handler for the
+    // restart here - a second handler ran after this one had already cleared
+    // _thread and dereferenced the null pointer, crashing the imager while
+    // recovering from a stalled write.
     connect(_thread, &QThread::finished, this, [this]() {
-        if (_thread)
+        // Ignore a stale finished notification from a thread that is no longer
+        // the current one (e.g. a retry thread was already started).
+        QObject *finishedThread = sender();
+        const bool isCurrentThread = (_thread != nullptr && finishedThread == _thread);
+        if (!isCurrentThread)
         {
-            _thread->deleteLater();
-            _thread = nullptr;
+            if (finishedThread)
+                finishedThread->deleteLater();
+            return;
         }
+
+        if (_restartAfterThreadStops)
+        {
+            // A stalled write is being retried in compatibility mode.  This signal
+            // only tells us that the *download* thread finished; the extraction
+            // thread it owns may still be stuck inside a syscall on the
+            // unresponsive device.  Stopping it first keeps the device from being
+            // written by two threads at once and prevents destroying a running
+            // QThread (Qt aborts the process in that case).
+            DownloadExtractThread *extractThread = qobject_cast<DownloadExtractThread*>(_thread);
+            if (extractThread != nullptr && !extractThread->cancelAndWaitForExtraction(10000))
+            {
+                _restartAfterThreadStops = false;
+                qWarning() << "Stalled write thread could not be stopped, aborting retry";
+                // Deliberately never destroy this object: it still owns a running
+                // thread, and starting a second write could corrupt the device.
+                _thread->setParent(nullptr);
+                _thread = nullptr;
+                onError(tr("The storage device stopped responding and could not be recovered.\n\n"
+                           "Please reconnect the storage device and try again."));
+                return;
+            }
+
+            // Restart only once the old thread object is gone.  Its destructor
+            // joins the extraction thread, so this also guarantees that the retry
+            // does not race with the previous attempt.
+            connect(_thread, &QObject::destroyed, this, [this]() {
+                if (!_restartAfterThreadStops)
+                    return;
+                _restartAfterThreadStops = false;
+                qDebug() << "Write thread stopped, starting new write in sync mode";
+                QTimer::singleShot(0, this, [this]() { startWrite(); });
+            }, Qt::SingleShotConnection);
+        }
+
+        _thread->deleteLater();
+        _thread = nullptr;
     });
 
     // Connect to progress signals if this is a DownloadExtractThread
@@ -1798,6 +1847,7 @@ void ImageWriter::skipCacheVerification()
 void ImageWriter::onCancelled()
 {
     setWriteState(WriteState::Cancelled);
+    _resetWriteRecoveryState();
     stopProgressPolling();
 
     // Clean up thread
@@ -2534,6 +2584,20 @@ void ImageWriter::stopProgressPolling()
 
 void ImageWriter::restartWrite(QString reason)
 {
+    // Cap automatic retries: a device that stalls again in compatibility mode is
+    // not going to recover, and endlessly restarting would keep re-writing the
+    // image from the beginning. Report it instead.
+    if (_restartAttempts >= kMaxAutomaticWriteRestarts)
+    {
+        qDebug() << "restartWrite: automatic restart limit reached, aborting write";
+        onError(tr("The storage device stopped responding and the write could not "
+                   "be completed, even after switching to compatibility mode.\n\n"
+                   "Reconnect the storage device and try again, or try a different "
+                   "card or card reader."));
+        return;
+    }
+    ++_restartAttempts;
+
     qDebug() << "Restarting write:" << reason;
     
     // Show warning to user
@@ -2544,16 +2608,19 @@ void ImageWriter::restartWrite(QString reason)
     
     // Record the failed attempt
     _performanceStats->endSession(false, "Async I/O stall - restarting in sync mode");
-    
-    // Stop current thread and restart when it finishes
+
+    // Leave the "write in progress" states so startWrite()'s re-entry guard does
+    // not silently swallow the retry (ignoring the retry would leave the stalled
+    // write hanging forever with no watchdog running).
+    setWriteState(WriteState::Idle);
+
+    // Stop current thread and restart when it finishes.
+    //
+    // The QThread::finished handler installed by startWrite() owns cleanup of
+    // _thread and performs the deferred restart; no extra handler may be
+    // installed here (see the comment there).
     if (_thread && _thread->isRunning()) {
-        connect(_thread, &QThread::finished, this, [this]() {
-            qDebug() << "Thread stopped, starting new write in sync mode";
-            _thread->deleteLater();
-            _thread = nullptr;
-            startWrite();
-        }, Qt::SingleShotConnection);
-        
+        _restartAfterThreadStops = true;
         _thread->cancelDownload();
     } else {
         // Thread already stopped
@@ -2563,6 +2630,12 @@ void ImageWriter::restartWrite(QString reason)
         }
         startWrite();
     }
+}
+
+void ImageWriter::_resetWriteRecoveryState()
+{
+    _restartAttempts = 0;
+    _restartAfterThreadStops = false;
 }
 
 void ImageWriter::setWriteState(WriteState state)
@@ -2629,6 +2702,7 @@ void ImageWriter::onSuccess()
     }
 
     setWriteState(WriteState::Succeeded);
+    _resetWriteRecoveryState();
     stopProgressPolling();
 
     // End performance stats session
@@ -2657,6 +2731,7 @@ void ImageWriter::onError(QString msg)
     }
     
     setWriteState(WriteState::Failed);
+    _resetWriteRecoveryState();
     stopProgressPolling();
     
     // Cancel any running write thread to prevent orphaned operations.
@@ -4399,13 +4474,62 @@ void ImageWriter::_continueStartWriteAfterCacheVerification(bool cacheIsValid)
     connect(_thread, SIGNAL(error(QString)), SLOT(onError(QString)));
     connect(_thread, SIGNAL(finalizing()), SLOT(onFinalizing()));
     connect(_thread, SIGNAL(preparationStatusUpdate(QString)), SLOT(onPreparationStatusUpdate(QString)));
-    // Ensure cleanup of thread pointer on finish in all paths
+    // Ensure cleanup of thread pointer on finish in all paths.
+    //
+    // This handler is the single owner of _thread's lifetime and of the deferred
+    // recovery restart: restartWrite() only sets _restartAfterThreadStops and
+    // cancels the thread.  Do NOT add another QThread::finished handler for the
+    // restart here - a second handler ran after this one had already cleared
+    // _thread and dereferenced the null pointer, crashing the imager while
+    // recovering from a stalled write.
     connect(_thread, &QThread::finished, this, [this]() {
-        if (_thread)
+        // Ignore a stale finished notification from a thread that is no longer
+        // the current one (e.g. a retry thread was already started).
+        QObject *finishedThread = sender();
+        const bool isCurrentThread = (_thread != nullptr && finishedThread == _thread);
+        if (!isCurrentThread)
         {
-            _thread->deleteLater();
-            _thread = nullptr;
+            if (finishedThread)
+                finishedThread->deleteLater();
+            return;
         }
+
+        if (_restartAfterThreadStops)
+        {
+            // A stalled write is being retried in compatibility mode.  This signal
+            // only tells us that the *download* thread finished; the extraction
+            // thread it owns may still be stuck inside a syscall on the
+            // unresponsive device.  Stopping it first keeps the device from being
+            // written by two threads at once and prevents destroying a running
+            // QThread (Qt aborts the process in that case).
+            DownloadExtractThread *extractThread = qobject_cast<DownloadExtractThread*>(_thread);
+            if (extractThread != nullptr && !extractThread->cancelAndWaitForExtraction(10000))
+            {
+                _restartAfterThreadStops = false;
+                qWarning() << "Stalled write thread could not be stopped, aborting retry";
+                // Deliberately never destroy this object: it still owns a running
+                // thread, and starting a second write could corrupt the device.
+                _thread->setParent(nullptr);
+                _thread = nullptr;
+                onError(tr("The storage device stopped responding and could not be recovered.\n\n"
+                           "Please reconnect the storage device and try again."));
+                return;
+            }
+
+            // Restart only once the old thread object is gone.  Its destructor
+            // joins the extraction thread, so this also guarantees that the retry
+            // does not race with the previous attempt.
+            connect(_thread, &QObject::destroyed, this, [this]() {
+                if (!_restartAfterThreadStops)
+                    return;
+                _restartAfterThreadStops = false;
+                qDebug() << "Write thread stopped, starting new write in sync mode";
+                QTimer::singleShot(0, this, [this]() { startWrite(); });
+            }, Qt::SingleShotConnection);
+        }
+
+        _thread->deleteLater();
+        _thread = nullptr;
     });
 
     // Connect to progress signals if this is a DownloadExtractThread

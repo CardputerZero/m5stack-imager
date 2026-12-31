@@ -12,6 +12,59 @@
 #include <QUrl>
 #include <QDebug>
 
+#include <cstring>
+
+namespace {
+
+// True when the header belongs to a single-stream compression format that holds
+// exactly one decompressed disk image (.img.gz, .img.xz, .img.zst, ...).
+//
+// These must be decompressed with libarchive's "raw" format only: when the real
+// archive formats are enabled as well, the tar bidder can claim a decompressed
+// payload that begins with zero blocks, report EOF for the header and then fail
+// every read.  That misdetection previously made the imager copy the compressed
+// file verbatim onto the storage device while reporting success.
+bool hasSingleStreamCompressionMagic(const char *data, qint64 len)
+{
+    if (data == nullptr || len <= 0)
+        return false;
+
+    const auto startsWith = [data, len](const char *magic, qint64 magicLen) {
+        return len >= magicLen && std::memcmp(data, magic, static_cast<size_t>(magicLen)) == 0;
+    };
+
+    if (startsWith("\x1f\x8b", 2))                  return true;  // gzip
+    if (startsWith("\xfd\x37\x7a\x58\x5a\x00", 6))  return true;  // xz / lzma
+    if (startsWith("\x28\xb5\x2f\xfd", 4))          return true;  // zstd
+    if (startsWith("BZh", 3))                       return true;  // bzip2
+    if (startsWith("\x1f\x9d", 2))                  return true;  // compress (.Z)
+    if (startsWith("\x04\x22\x4d\x18", 4))          return true;  // lz4 frame
+
+    return false;
+}
+
+// True for real archive formats that have to be extracted entry-by-entry.
+bool hasArchiveMagic(const char *data, qint64 len)
+{
+    if (data == nullptr || len <= 0)
+        return false;
+
+    const auto startsWith = [data, len](const char *magic, qint64 magicLen) {
+        return len >= magicLen && std::memcmp(data, magic, static_cast<size_t>(magicLen)) == 0;
+    };
+
+    // zip (normal, empty and spanned signatures)
+    if (startsWith("PK\x03\x04", 4) || startsWith("PK\x05\x06", 4) || startsWith("PK\x07\x08", 4))
+        return true;
+    // 7-zip
+    if (startsWith("\x37\x7a\xbc\xaf\x27\x1c", 6))
+        return true;
+
+    return false;
+}
+
+} // namespace
+
 LocalFileExtractThread::LocalFileExtractThread(const QByteArray &url, const QByteArray &dst, const QByteArray &expectedHash, QObject *parent)
     : DownloadExtractThread(url, dst, expectedHash, parent)
 {
@@ -168,6 +221,33 @@ void LocalFileExtractThread::extractRawImageRun()
 
 bool LocalFileExtractThread::_testArchiveFormat()
 {
+    // Save current file position
+    qint64 originalPos = _inputfile.pos();
+
+    // Sniff the header before asking libarchive to guess.  libarchive's probing is
+    // not reliable for single-stream compressed images (the decompressed payload
+    // may be claimed as an empty tar), and a false negative here used to make the
+    // caller copy the *compressed* bytes verbatim onto the storage device while
+    // still reporting success.
+    char magic[16] = {0};
+    qint64 readBytes = 0;
+    {
+        const qint64 sniffLen = qMin<qint64>(static_cast<qint64>(sizeof(magic)), _inputfile.size());
+        if (sniffLen > 0)
+        {
+            _inputfile.seek(0);
+            readBytes = _inputfile.read(magic, sniffLen);
+            _inputfile.seek(originalPos);
+        }
+    }
+
+    if (readBytes > 0 && hasSingleStreamCompressionMagic(magic, readBytes))
+    {
+        _rawStreamOnly = true;
+        qDebug() << "Detected single-stream compressed image, decompressing with raw stream format";
+        return true;
+    }
+
     // Test if libarchive can handle this file format AND actually extract data from it
     struct archive *a = archive_read_new();
     struct archive_entry *entry;
@@ -177,9 +257,6 @@ bool LocalFileExtractThread::_testArchiveFormat()
     archive_read_support_filter_all(a);
     archive_read_support_format_all(a);
     archive_read_support_format_raw(a);
-    
-    // Save current file position
-    qint64 originalPos = _inputfile.pos();
     
     // Try to open the file with libarchive
     if (archive_read_open(a, this, NULL, &LocalFileExtractThread::_archive_read_test, &LocalFileExtractThread::_archive_close_test) == ARCHIVE_OK)
@@ -221,6 +298,16 @@ bool LocalFileExtractThread::_testArchiveFormat()
     
     // Restore original file position
     _inputfile.seek(originalPos);
+
+    // Last line of defence: never fall back to copying a file whose header says
+    // it is an archive.  Extracting may still fail (and then reports an error),
+    // but writing compressed bytes onto the card is never acceptable.
+    if (!canUseArchive && readBytes > 0 && hasArchiveMagic(magic, readBytes))
+    {
+        qDebug() << "Archive magic detected even though libarchive probing failed,"
+                    " using archive extraction";
+        canUseArchive = true;
+    }
     
     return canUseArchive;
 }

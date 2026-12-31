@@ -138,7 +138,13 @@ DownloadExtractThread::~DownloadExtractThread()
     _cancelExtract();
     if (!_extractThread->wait(10000))
     {
+        // terminate() is asynchronous - wait again so that this QThread object is
+        // never destroyed while the underlying thread is still running (Qt calls
+        // abort() in that case).
+        qWarning() << "Extraction thread did not stop within 10s, terminating it";
         _extractThread->terminate();
+        if (!_extractThread->wait(5000))
+            qWarning() << "Extraction thread still running after terminate()";
     }
     
     // Wait for any pending async writes before destroying ring buffers
@@ -151,6 +157,21 @@ DownloadExtractThread::~DownloadExtractThread()
     // Ring buffer destructors handle memory cleanup
     _writeRingBuffer.reset();
     _ringBuffer.reset();
+}
+
+bool DownloadExtractThread::cancelAndWaitForExtraction(int timeoutMs)
+{
+    _cancelled = true;
+    _cancelExtract();
+
+    if (_extractThread == nullptr || _extractThread->isFinished())
+        return true;
+
+    if (_extractThread->wait(timeoutMs))
+        return true;
+
+    qWarning() << "Extraction thread still running after" << timeoutMs << "ms";
+    return false;
 }
 
 void DownloadExtractThread::_onDevicePrepared()
@@ -360,8 +381,19 @@ void DownloadExtractThread::extractImageRun()
     int r;
 
     archive_read_support_filter_all(a);
-    archive_read_support_format_all(a);
-    archive_read_support_format_raw(a); // for .gz and such
+    if (_rawStreamOnly)
+    {
+        // Single-stream compressed image (e.g. .img.gz / .img.xz).  Do not enable
+        // the real archive formats: libarchive's tar bidder can claim a
+        // decompressed payload that starts with zero blocks, reports EOF and then
+        // fails every read.  The raw format streams the decompressed image as-is.
+        archive_read_support_format_raw(a);
+    }
+    else
+    {
+        archive_read_support_format_all(a);
+        archive_read_support_format_raw(a); // for .gz and such
+    }
     
     // Configure decompression options for optimal performance
     // Note: These options are hints - libarchive ignores unsupported ones
